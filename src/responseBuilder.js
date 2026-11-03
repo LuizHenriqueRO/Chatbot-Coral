@@ -42,7 +42,7 @@ export function buildResponse(intent, driveResult, mediaResult, recipient_phone)
     }
   } else if (intent.action === 'info') {
     if (intent.info_type === 'agenda') {
-      message_text = `🗓️ *Agenda do Coral (2º semestre)* 📍\n\n*AGOSTO*\n22/08 - sábado 9h - IASD Asa Norte\n23/08 - domingo 19h - IASD Asa Norte\n29/08 - sábado 15h - Encontro de Corais (Gama Oeste)\n\n*SETEMBRO*\n26/09 - sábado 9h - IASD Asa Norte\n27/09 - domingo 19h - IASD Asa Norte\n\n*OUTUBRO*\n31/10 - sábado 9h - IASD Asa Norte\n\n*NOVEMBRO*\n06 a 08/11 - Viagem a Campos Belos\n15/11 - domingo 19h - IASD Asa Norte\n\n*DEZEMBRO*\n05/12 - sábado 17h - IASD Estância 2 sede\n12/12 - sábado 19h - Musical de natal - IASD Asa Norte`;
+      message_text = `🗓️ *Agenda do Coral* 📍\n\n*NOVEMBRO*\n06 a 08/11 - Viagem a Campos Belos\n15/11 - domingo 19h - IASD Asa Norte\n27/11 - sexta-feira 19h - 108 Sul\n28/11 - sábado 14h - Hospital Santa Lúcia Sul\n\n*DEZEMBRO*\n04/12 - sexta-feira 18h - Terraço Shopping\n05/12 - sábado 16h - IASD Estância 2 sede\n06/12 - domingo 15h - ensaio geral\n11/12 - sexta-feira 18h30 - ensaio geral\n12/12 - sábado 19h - Musical de natal - IASD Asa Norte\n18/12 - sexta-feira 19h - serenata nas quadras da Asa Norte`;
       api_payload.type = 'text';
       api_payload.text = { body: message_text };
     } else if (intent.info_type === 'link_kits') {
