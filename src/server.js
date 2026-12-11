@@ -5,6 +5,7 @@ import { google } from 'googleapis';
 import { parseIntent } from './intentParser.js';
 import { searchDrive, searchSongVoices, downloadFileBuffer, getPaletteImagesFromDrive } from './googleDriveService.js';
 import { buildResponse } from './responseBuilder.js';
+import { COLLECTIONS } from './repertoire.js';
 import { uploadMediaToWhatsApp } from './whatsappMediaService.js';
 import { getHistory, addMessageToHistory } from './memoryService.js';
 import { startCronJobs } from './cronService.js';
@@ -75,11 +76,14 @@ app.post('/webhook', async (req, res) => {
                 console.log('Intents parsed:', JSON.stringify(intents, null, 2));
 
                 // Checa se é pedido em lote (ex: várias músicas ou várias vozes)
+                const searchIntents = intents.filter(i => i.action === 'search');
                 const isSearchBatch =
-                  intents.length > 0 &&
-                  intents.every(i => i.action === 'search' && i.category === 'coral') &&
-                  (intents.length > 1 || intents.some(i => Array.isArray(i.voice_parts) && i.voice_parts.length > 1));
-                const isCollectionBatch = isSearchBatch && intents.some(i => i.collection);
+                  searchIntents.length > 0 &&
+                  searchIntents.every(i => i.category === 'coral') &&
+                  (searchIntents.length > 1 || searchIntents.some(i => Array.isArray(i.voice_parts) && i.voice_parts.length > 1));
+                const collectionId = isSearchBatch ? (searchIntents.find(i => i.collection)?.collection || null) : null;
+                const isCollectionBatch = Boolean(collectionId);
+                const collectionLabel = collectionId ? (COLLECTIONS[collectionId]?.label || 'Musical de Natal 2026') : null;
                 const sentFileIds = new Set();
                 const sentLabels = [];
                 const missingItems = [];
@@ -92,7 +96,7 @@ app.post('/webhook', async (req, res) => {
                     messaging_product: 'whatsapp',
                     to: sender_phone,
                     type: 'text',
-                    text: { body: '🎄 Buscando os materiais do *Musical de Natal 2026*... Aguarde um momento enquanto envio tudo para você! 🎶' }
+                    text: { body: `🎄 Buscando os materiais do *${collectionLabel}*... Aguarde um momento enquanto envio tudo para você! 🎶` }
                   });
                 }
 
@@ -359,10 +363,12 @@ app.post('/webhook', async (req, res) => {
 
                 if (isSearchBatch) {
                   let batchSummaryText = '';
+                  const missingMsg = buildMissingItemsMessage(missingItems, isCollectionBatch);
+
                   if (sentCount === 0) {
                     const notFoundMsg = isCollectionBatch
-                      ? 'Não encontrei no Drive os arquivos solicitados do *Musical de Natal 2026*. Verifique se as músicas já estão na pasta do Drive ou fale com o regente. 🎵'
-                      : `Não encontrei no Drive os arquivos solicitados para *${intents[0].song_name}*. Verifique com o regente. 🎵`;
+                      ? `Não encontrei no Drive os arquivos solicitados do *${collectionLabel}*.${missingMsg ? `\n\n${missingMsg}` : ''}\n\nVerifique com o regente. 🎵`
+                      : `Não encontrei no Drive os arquivos solicitados para *${searchIntents[0].song_name}*. Verifique com o regente. 🎵`;
                     batchSummaryText = notFoundMsg;
                     await sendWhatsAppMessage({
                       messaging_product: 'whatsapp',
@@ -371,24 +377,11 @@ app.post('/webhook', async (req, res) => {
                       text: { body: notFoundMsg }
                     });
                   } else {
-                    const contextLabel = isCollectionBatch ? 'Musical de Natal 2026' : intents[0].song_name;
+                    const contextLabel = isCollectionBatch ? collectionLabel : searchIntents[0].song_name;
                     batchSummaryText = `Enviei ${sentCount} arquivo(s) de ${contextLabel}: ${sentLabels.join(', ')}.`;
 
-                    if (missingItems.length > 0) {
-                      const groupedMissing = new Map();
-                      for (const item of missingItems) {
-                        const list = groupedMissing.get(item.song_name) || [];
-                        if (item.voice_part) {
-                          list.push(item.voice_part);
-                        } else if (item.file_type) {
-                          list.push(item.file_type === 'pdf' ? 'partitura' : item.file_type === 'txt' ? 'letra' : item.file_type);
-                        }
-                        groupedMissing.set(item.song_name, list);
-                      }
-                      const missingLines = Array.from(groupedMissing.entries()).map(([song, parts]) =>
-                        parts.length > 0 ? `• *${song}* (${parts.join(', ')})` : `• *${song}*`
-                      );
-                      const missingMsg = `⚠️ Alguns itens não foram encontrados no Drive:\n${missingLines.join('\n')}`;
+                    if (missingMsg) {
+                      batchSummaryText += `\n${missingMsg}`;
                       await sendWhatsAppMessage({
                         messaging_product: 'whatsapp',
                         to: sender_phone,
@@ -418,6 +411,45 @@ app.post('/webhook', async (req, res) => {
     }
   }
 });
+
+// Monta o aviso dos itens que não existem no Drive.
+// Para kits agrupa por naipe ("estas músicas não têm kit de Tenor"); para outros materiais, por música.
+function buildMissingItemsMessage(missingItems, isCollectionBatch) {
+  if (!missingItems || missingItems.length === 0) return '';
+
+  const audioByVoice = new Map();
+  const otherBySong = new Map();
+  for (const item of missingItems) {
+    if (item.file_type === 'audio' && item.voice_part) {
+      const voice = formatVoiceName(item.voice_part);
+      const songs = audioByVoice.get(voice) || [];
+      if (!songs.includes(item.song_name)) songs.push(item.song_name);
+      audioByVoice.set(voice, songs);
+    } else {
+      const label = item.file_type === 'pdf' ? 'partitura' : item.file_type === 'txt' ? 'letra' : (item.file_type || 'arquivo');
+      const parts = otherBySong.get(item.song_name) || [];
+      if (!parts.includes(label)) parts.push(label);
+      otherBySong.set(item.song_name, parts);
+    }
+  }
+
+  const blocks = [];
+  for (const [voice, songs] of audioByVoice.entries()) {
+    if (isCollectionBatch || songs.length > 1) {
+      const header = songs.length === 1
+        ? `⚠️ A música abaixo não tem kit de *${voice}*:`
+        : `⚠️ As músicas abaixo não têm kit de *${voice}*:`;
+      blocks.push(`${header}\n${songs.map(song => `• ${song}`).join('\n')}`);
+    } else {
+      blocks.push(`⚠️ A música *${songs[0]}* não tem kit de *${voice}*.`);
+    }
+  }
+  if (otherBySong.size > 0) {
+    const lines = Array.from(otherBySong.entries()).map(([song, parts]) => `• *${song}* (${parts.join(', ')})`);
+    blocks.push(`⚠️ Estes materiais não foram encontrados no Drive:\n${lines.join('\n')}`);
+  }
+  return blocks.join('\n\n');
+}
 
 function formatVoiceName(voicePart) {
   const labels = {

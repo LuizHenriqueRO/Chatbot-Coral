@@ -13,7 +13,7 @@ Este chatbot funciona como um bibliotecário e assistente amigável, alimentado 
 
 ### 🎵 Recursos Principais
 
-*   **🎙️ Kits de Voz sob Demanda:** Peça por naipes específicos (Soprano, Contralto, Tenor, Baixo). O bot permite também pedidos em lote (ex: *"Mande todas as vozes da música X"*).
+*   **🎙️ Kits de Voz sob Demanda:** Peça por naipes específicos (Soprano, Contralto, Tenor, Baixo). O bot permite também pedidos em lote (ex: *"Mande todas as vozes da música X"*) e um naipe para todas as músicas do Musical de Natal (ex: *"Me manda o tenor das músicas de natal"*), avisando quais músicas não têm aquele naipe.
 *   **🎼 Partituras e Letras:** Acesso a PDFs e textos extraídos diretamente do Drive.
 *   **📖 Hinário Adventista:** Busca instantânea por letras dos hinos.
 *   **📚 Acervo de Ellen White:** Pesquisa de livros em PDF com identificação inteligente de volumes (ex: *Testemunhos Seletos*).

@@ -52,16 +52,20 @@ export function normalizeVoicePart(voicePart) {
   return VOICE_ALIASES[norm] || normalizeText(voicePart);
 }
 
-export function detectCollectionFromText(text) {
-  const norm = normalizeText(text);
-  if (
-    norm.includes('musical de natal') ||
-    norm.includes('musical natal') ||
-    norm.includes('cantata de natal') ||
-    norm.includes('cantata natal') ||
-    norm === 'musical_natal_2026'
-  ) {
-    return MUSICAL_NATAL_2026_ID;
+/**
+ * Valida o identificador de coleção devolvido pela IA.
+ * A interpretação do pedido do usuário (ex: "músicas de natal", "cantata", "musical")
+ * fica a cargo da IA; aqui só aceitamos IDs conhecidos (ou o próprio rótulo da coleção),
+ * para não confiar em valores inventados.
+ */
+export function resolveCollectionId(value) {
+  if (!value) return null;
+  if (COLLECTIONS[value]) return value;
+  const norm = normalizeText(value).replace(/[^a-z0-9]/g, '');
+  for (const collection of Object.values(COLLECTIONS)) {
+    const idNorm = normalizeText(collection.id).replace(/[^a-z0-9]/g, '');
+    const labelNorm = normalizeText(collection.label).replace(/[^a-z0-9]/g, '');
+    if (norm === idNorm || norm === labelNorm) return collection.id;
   }
   return null;
 }

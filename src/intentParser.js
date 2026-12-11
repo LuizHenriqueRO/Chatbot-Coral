@@ -5,9 +5,16 @@ import {
   MUSICAL_NATAL_2026_ID,
   MUSICAL_NATAL_2026_SONGS,
   VOICE_GROUPS,
-  detectCollectionFromText,
   normalizeVoicePart,
+  resolveCollectionId,
 } from './repertoire.js';
+
+// Pergunta usada quando o usuário pede kits do Musical sem dizer o naipe,
+// ou pede todos os naipes de todas as músicas (não suportado).
+export const COLLECTION_VOICE_QUESTION =
+  'Para o *Musical de Natal 2026* eu envio *um naipe* para todas as músicas. 🎄\n' +
+  'Qual naipe você deseja: *Soprano*, *Contralto*, *Tenor* ou *Baixo*?\n\n' +
+  'Se preferir todos os naipes, me diga de *qual música* do musical que eu envio todos dela.';
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 
@@ -86,21 +93,35 @@ REGRAS CRÍTICAS PARA BUSCA E CATEGORIZAÇÃO E CONTEXTO:
 1.1. COLEÇÃO MUSICAL DE NATAL 2026 (collection: "musical_natal_2026"):
    As músicas oficiais do Musical de Natal 2026 são:
    ${MUSICAL_NATAL_2026_SONGS.map((s, idx) => `${idx + 1}. ${s}`).join('\n   ')}
-   - Se o usuário pedir materiais do "Musical de Natal", "Musical de Natal 2026", "Cantata de Natal" ou "músicas do musical de natal", use category: "coral", collection: "musical_natal_2026", song_name: null.
-   - NÃO tente listar as 8 músicas manualmente em 8 objetos separados quando usar "collection": basta retornar UM objeto com collection: "musical_natal_2026" (ou um por naipe/tipo se pedir várias coisas, ex: baixo e tenor, ou partituras + kits). O sistema expandirá automaticamente para todas as 8 músicas.
-   - REGRA DO NAIPE NO MUSICAL:
-     * Se o usuário especificar o(s) naipe(s) (ex: "todos os kits do baixo das músicas do musical de Natal 2026", "kits de contralto do musical de Natal"), retorne SOMENTE o(s) naipe(s) pedido(s) (ex: voice_part: "baixo"). Aqui "todos" refere-se a TODAS AS MÚSICAS do musical, não a todas as vozes!
-     * Se o usuário pedir TODOS os kits ou usar plural sem especificar naipe (ex: "todos os kits de voz do musical de Natal", "os kits de voz das músicas do musical de Natal", "todas as vozes do musical de Natal"), retorne collection: "musical_natal_2026", file_type: "audio", voice_part: "todos" (para mandar tudo de todas as 8 músicas).
-     * Se o usuário pedir no singular sem especificar naipe (ex: "quero o kit de voz do musical de Natal"), use action: "chat" perguntando: "Para qual naipe você deseja o kit do Musical de Natal 2026 (Soprano, Contralto, Tenor, Baixo ou Todos)?"
-   - Se o usuário pedir "as partituras [das músicas] do musical de Natal", retorne collection: "musical_natal_2026", file_type: "pdf", voice_part: null.
-   - Se o usuário pedir "as letras [das músicas] do musical de Natal", retorne collection: "musical_natal_2026", file_type: "txt", voice_part: null.
-   - Se o usuário perguntar apenas quais são as músicas do Musical de Natal 2026, use action: "chat" listando as 8 músicas acima de forma amigável.
+
+   QUANDO USAR collection: "musical_natal_2026"
+   Use quando o usuário se referir ao CONJUNTO das músicas de Natal, mesmo que com palavras diferentes ou escrita informal. Interprete o sentido, não palavras exatas. Exemplos de formas de se referir à coleção:
+   "músicas de natal", "musicas do natal", "as de natal", "musical", "musical de natal", "o musical", "cantata", "cantata de natal", "apresentação de natal", "programa de natal", "repertório de natal", "louvores de natal", "as músicas natalinas", "todas as músicas do musical", "as 8 músicas".
+   Também use quando o histórico mostrar que o assunto é o Musical de Natal e o usuário responder de forma curta (ex: "tenor", "agora o baixo", "e as partituras?").
+   NÃO use collection quando o usuário citar UMA música específica, mesmo que ela seja do Musical (ex: "Ó Noite Santa"). Nesse caso use song_name com o nome da música e collection: null.
+   Se ele citar DUAS ou mais músicas específicas (mas não todas), crie um "search" separado para cada música com song_name (collection: null).
+   Quando usar collection, song_name deve ser null e retorne UM objeto por naipe/tipo de material (o sistema expande para as 8 músicas sozinho). NUNCA liste as 8 músicas em objetos separados.
+
+   REGRAS DE NAIPE NO MUSICAL (kits de voz / áudio):
+   a) UM NAIPE PARA TODAS AS MÚSICAS (permitido): se o usuário disser o naipe junto com a coleção, retorne voice_part com esse naipe. Aqui palavras como "todos", "todas" e plurais se referem às MÚSICAS, não aos naipes.
+      Ex: "me manda o tenor das músicas de natal", "quero os kits de soprano do musical", "baixo de todas as músicas de natal", "manda as vozes de contralto da cantata", "sou tenor, me manda o musical".
+   b) MAIS DE UM NAIPE CITADO EXPLICITAMENTE (permitido): se ele citar os naipes por nome (ex: "tenor e baixo das músicas de natal"), crie um "search" com collection para CADA naipe citado.
+   c) TODOS OS NAIPES DE TODAS AS MÚSICAS (NÃO permitido): se ele pedir todos os kits/vozes/naipes do musical sem dizer qual naipe (ex: "me manda todos os kits do musical", "todas as vozes das músicas de natal", "manda tudo do musical", "os kits de voz das músicas de natal"), NÃO busque. Retorne action "chat" com chat_response EXATAMENTE:
+      ${JSON.stringify(COLLECTION_VOICE_QUESTION)}
+   d) KIT DO MUSICAL SEM NAIPE, NO SINGULAR (ex: "quero o kit do musical de natal", "kit de voz das músicas de natal"): mesma resposta "chat" da regra (c).
+   e) Se, depois dessa pergunta, ele responder "todos", "todas" ou "tudo", NÃO busque: responda com "chat" explicando de forma gentil que para o musical é enviado um naipe por vez e pergunte qual naipe ou qual música ele deseja.
+   f) Use "todos" em voice_part SOMENTE para UMA música específica (song_name preenchido), NUNCA junto com collection.
+
+   OUTROS MATERIAIS DO MUSICAL:
+   - Partituras de todas as músicas ("as partituras do musical", "partituras das músicas de natal"): collection, file_type: "pdf", voice_part: null.
+   - Letras de todas as músicas ("as letras das músicas de natal", "letra do musical"): collection, file_type: "txt", voice_part: null.
+   - Se perguntar quais são as músicas do Musical/de Natal, use action "chat" listando as 8 músicas acima de forma amigável.
 2. PEDIDO MÚLTIPLO: Se o usuário pedir VÁRIOS materiais na mesma mensagem (ex: "quero o contralto e a partitura da música X, e também a letra do hino Y"), crie uma ação "search" SEPARADA para CADA item solicitado e inclua todas elas no array "intents". Nunca junte nomes de músicas num só "search".
 3. CONTEXTO (MEMÓRIA): Você agora possui acesso ao histórico das últimas mensagens do usuário. Isso significa que se na mensagem passada o usuário perguntou "Tem a música Alfa e Ômega?", e agora ele mandar na nova mensagem "Sim, quero a de Tenor", VOCÊ DEVE cruzar as informações e montar um JSON de "search" com song_name: "Alfa e Ômega", file_type: "audio" e voice_part: "tenor". Nunca esqueça do contexto passado para completar a ação de buscar.
 5. FALTA DE VOZ EXIGIDA (APENAS PARA ÁUDIOS DE CORAL): Se o usuário quer áudio/kit e a voz (Soprano, Contralto, Tenor, Baixo) NÃO foi dita na mensagem atual e NÃO está no histórico:
    - REGRA 1 (Lote/Plural para música individual): SE E SOMENTE SE a mensagem atual do usuário pedir uma música específica usando PLURAL explícito ou a palavra "todos" sem citar um naipe específico (ex: "os kits da música Eu verei", "mande todos de Eu verei", "todas as vozes"), retorne voice_part: "todos" (ou 4 intenções de "search" separadas, uma para cada voz).
    - REGRA 2 (Singular/Nome da Música): Se o pedido for SINGULAR ("o kit") ou se o usuário enviar APENAS O NOME DA MÚSICA (ex: "Ainda há tempo", "Eu verei"), VOCÊ É ESTRITAMENTE PROIBIDO de buscar as 4 vozes! Você deve retornar UMA ÚNICA intenção com action "chat" perguntando: "Qual é o seu naipe (Soprano, Contralto, Tenor, Baixo ou Todos)?"
-   - ATENÇÃO: se pelo histórico ele já tiver respondido a voz em mensagens anteriores, você deve usar essa voz deduzida. Se no histórico o assunto era o Musical de Natal 2026 e ele responder só "baixo", "todos" ou "as partituras", preencha collection: "musical_natal_2026"!
+   - ATENÇÃO: se pelo histórico ele já tiver respondido a voz em mensagens anteriores, você deve usar essa voz deduzida. Se no histórico o assunto era o Musical de Natal 2026 e ele responder só um naipe (ex: "baixo") ou "as partituras", preencha collection: "musical_natal_2026" (para "todos", siga a regra 1.1 (e)).
 6. FALTA DE VOLUME (Livros EGW): ATENÇÃO! Alguns livros de Ellen White possuem múltiplos volumes. São eles:
    - "Mensagens Escolhidas" (volumes 1 ao 3)
    - "Mente, Caráter e Personalidade" (volumes 1 ao 2)
@@ -125,14 +146,46 @@ Resposta: { "intents": [
   {"action": "search", "category": "hinario", "song_name": "450", "file_type": "txt", "voice_part": null}
 ] }
 
-Usuário: "Me mande os kits de voz das músicas do musical de Natal"
-Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "audio", "voice_part": "todos"} ] }
+--- Exemplos do Musical de Natal 2026 ---
+Usuário: "me manda o tenor das musicas de natal"
+Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "audio", "voice_part": "tenor"} ] }
 
 Usuário: "Me mande todos os kits do baixo das músicas do musical de Natal 2026"
 Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "audio", "voice_part": "baixo"} ] }
 
+Usuário: "sou contralto, quero as vozes da cantata"
+Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "audio", "voice_part": "contralto"} ] }
+
+Usuário: "kits de soprano e tenor do musical"
+Resposta: { "intents": [
+  {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "audio", "voice_part": "soprano"},
+  {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "audio", "voice_part": "tenor"}
+] }
+
+Usuário: "Me mande os kits de voz das músicas do musical de Natal"
+Resposta (todos os naipes de todas as músicas não é permitido): { "intents": [ {"action": "chat", "chat_response": ${JSON.stringify(COLLECTION_VOICE_QUESTION)}, "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "audio", "voice_part": null} ] }
+
+*(Contexto)* User: "me manda o soprano das músicas de natal" / Bot: "Enviei 8 arquivo(s)..."
+Usuário digita: "agora o baixo"
+Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "audio", "voice_part": "baixo"} ] }
+
+Usuário: "me manda o tenor de Ó Noite Santa"
+Resposta (uma música específica, sem collection): { "intents": [ {"action": "search", "category": "coral", "collection": null, "song_name": "Ó Noite Santa!", "file_type": "audio", "voice_part": "tenor"} ] }
+
+Usuário: "quero todos os naipes de Povos Cantai"
+Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": null, "song_name": "Povos Cantai", "file_type": "audio", "voice_part": "todos"} ] }
+
+Usuário: "baixo de Onde estavam e de Presente de Natal"
+Resposta: { "intents": [
+  {"action": "search", "category": "coral", "collection": null, "song_name": "Onde Estavam?", "file_type": "audio", "voice_part": "baixo"},
+  {"action": "search", "category": "coral", "collection": null, "song_name": "Presente De Natal", "file_type": "audio", "voice_part": "baixo"}
+] }
+
 Usuário: "Me mande as partituras do musical de Natal"
 Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "pdf", "voice_part": null} ] }
+
+Usuário: "quais são as músicas de natal?"
+Resposta: { "intents": [ {"action": "chat", "chat_response": "[lista amigável das 8 músicas do Musical de Natal 2026]"} ] }
 
 Usuário: "Me mande os kits de voz da música Eu verei"
 Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": null, "song_name": "Eu Verei", "file_type": "audio", "voice_part": "todos"} ] }
@@ -253,6 +306,7 @@ export async function parseIntent(message, history = [], sender_name = "Membro d
 export function expandIntents(intents = []) {
   const expanded = [];
   const audioIndexByKey = new Map();
+  let askedCollectionVoice = false;
 
   for (const intent of intents) {
     if (intent.action !== 'search') {
@@ -260,17 +314,37 @@ export function expandIntents(intents = []) {
       continue;
     }
 
-    const collectionId =
-      (intent.collection && COLLECTIONS[intent.collection] ? intent.collection : null) ||
-      detectCollectionFromText(intent.collection) ||
-      detectCollectionFromText(intent.song_name);
+    // A IA decide quando o pedido é da coleção; aqui só validamos o ID devolvido.
+    const collectionId = resolveCollectionId(intent.collection);
+    const normalizedVoice = normalizeVoicePart(intent.voice_part);
+
+    // Rede de segurança: kits da coleção exigem um naipe específico.
+    // "Todos os naipes de todas as músicas" (ou nenhum naipe) vira a pergunta do naipe.
+    if (
+      collectionId &&
+      intent.file_type === 'audio' &&
+      (!normalizedVoice || normalizedVoice === 'todos')
+    ) {
+      if (!askedCollectionVoice) {
+        askedCollectionVoice = true;
+        expanded.push({
+          ...intent,
+          action: 'chat',
+          chat_response: COLLECTION_VOICE_QUESTION,
+          collection: collectionId,
+          song_name: null,
+          voice_part: null,
+          voice_parts: [],
+        });
+      }
+      continue;
+    }
 
     const songs = collectionId
       ? COLLECTIONS[collectionId].songs
       : [intent.song_name];
 
-    const normalizedVoice = normalizeVoicePart(intent.voice_part);
-    const isAllVoices = intent.file_type === 'audio' && normalizedVoice === 'todos';
+    const isAllVoices = !collectionId && intent.file_type === 'audio' && normalizedVoice === 'todos';
 
     let voiceParts = [];
     let finalVoicePart = null;
@@ -310,6 +384,8 @@ export function expandIntents(intents = []) {
           song_name: songName,
           voice_part: finalVoicePart,
           voice_parts: [...voiceParts],
+          // Em "todos os naipes de UMA música" enviamos só o que existir, sem aviso.
+          // Em naipe específico (inclusive para a coleção) avisamos o que faltar.
           suppress_missing_voice_warning: isAllVoices,
         });
       } else {
@@ -326,10 +402,11 @@ export function expandIntents(intents = []) {
     }
   }
 
-  // Se o modelo emitiu separadamente os 4 naipes padrão para a mesma música sem especificar um único naipe
+  // Se o modelo emitiu separadamente os 4 naipes padrão para a mesma música (fora da coleção)
   for (const item of expanded) {
     if (
       item.action === 'search' &&
+      !item.collection &&
       item.category === 'coral' &&
       item.file_type === 'audio' &&
       item.voice_parts.length === VOICE_GROUPS.todos.length &&
@@ -340,5 +417,7 @@ export function expandIntents(intents = []) {
     }
   }
 
+  // Se sobrou pergunta de naipe junto com outras buscas da coleção (ex: "partituras e kits do musical"),
+  // mantemos as buscas e a pergunta; se só houver a pergunta, ela vai sozinha.
   return expanded;
 }
