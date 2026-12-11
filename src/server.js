@@ -74,11 +74,24 @@ app.post('/webhook', async (req, res) => {
                 const intents = await parseIntent(userText, history, sender_name);
                 console.log('Intents parsed:', JSON.stringify(intents, null, 2));
 
-                // Checa se é pedido em lote
-                const isAudioBatch = intents.length > 1 && intents.every(i => i.action === 'search' && i.category === 'coral' && i.file_type === 'audio' && i.song_name === intents[0].song_name);
-                let batchFails = 0;
+                // Checa se é pedido em lote (ex: todas as vozes de uma música ou músicas do Musical de Natal)
+                const isSearchBatch = intents.length > 1 && intents.every(i => i.action === 'search' && i.category === 'coral');
+                const isCollectionBatch = isSearchBatch && intents.some(i => i.collection);
+                const sentFileIds = new Set();
+                const sentLabels = [];
+                const missingItems = [];
+                let sentCount = 0;
 
                 await addMessageToHistory(sender_phone, 'user', userText);
+
+                if (isCollectionBatch) {
+                  await sendWhatsAppMessage({
+                    messaging_product: 'whatsapp',
+                    to: sender_phone,
+                    type: 'text',
+                    text: { body: '🎄 Buscando os materiais do *Musical de Natal 2026*... Aguarde um momento enquanto envio tudo para você! 🎶' }
+                  });
+                }
 
                 for (const intent of intents) {
                   let driveResult = null;
@@ -137,8 +150,19 @@ app.post('/webhook', async (req, res) => {
                       }
                     }
                   } else if (intent.action === 'search') {
-                    driveResult = await searchDrive(intent.song_name, intent.file_type, intent.voice_part, intent.category);
+                    driveResult = await searchDrive(
+                      intent.song_name,
+                      intent.file_type,
+                      intent.voice_part,
+                      intent.category,
+                      { collection: intent.collection }
+                    );
                     console.log('Drive search result:', JSON.stringify(driveResult, null, 2));
+
+                    if (driveResult.found && isSearchBatch && sentFileIds.has(driveResult.file_id)) {
+                      console.log(`Arquivo duplicado no lote ignorado: ${driveResult.file_name} (${driveResult.file_id})`);
+                      continue;
+                    }
 
                     if (driveResult.found) {
                       try {
@@ -166,19 +190,37 @@ app.post('/webhook', async (req, res) => {
                     }
                   }
 
-                  // Ignora falhas individuais em lotes
-                  if (intent.action === 'search' && driveResult && !driveResult.found && isAudioBatch) {
-                    batchFails++;
-                    if (batchFails < intents.length) {
-                      console.log(`Missing part ${intent.voice_part} in batch request. Skipping error message.`);
-                      continue;
-                    }
+                  // Trata falhas individuais em lotes sem interromper os demais arquivos
+                  if (intent.action === 'search' && driveResult && !driveResult.found && isSearchBatch) {
+                    missingItems.push({
+                      song_name: intent.song_name,
+                      voice_part: intent.voice_part,
+                      file_type: intent.file_type,
+                    });
+                    continue;
                   }
 
                   const response = buildResponse(intent, driveResult, mediaResult, sender_phone);
                   console.log('Response built:', JSON.stringify(response, null, 2));
-                  
-                  await addMessageToHistory(sender_phone, 'assistant', response.message_text);
+
+                  if (isSearchBatch && driveResult?.found) {
+                    sentFileIds.add(driveResult.file_id);
+                    sentCount++;
+                    sentLabels.push(`${intent.song_name}${intent.voice_part ? ` (${intent.voice_part})` : ''}`);
+
+                    if (intent.file_type === 'audio') {
+                      const voiceDisplay = formatVoiceDisplay(intent);
+                      await sendWhatsAppMessage({
+                        messaging_product: 'whatsapp',
+                        to: sender_phone,
+                        type: 'text',
+                        text: { body: `🎶 *${intent.song_name}*${voiceDisplay ? ` — ${voiceDisplay}` : ''}` }
+                      });
+                      await new Promise(resolve => setTimeout(resolve, 150));
+                    }
+                  } else {
+                    await addMessageToHistory(sender_phone, 'assistant', response.message_text);
+                  }
 
                   await sendWhatsAppMessage(response.api_payload);
 
@@ -201,6 +243,50 @@ app.post('/webhook', async (req, res) => {
                     }
                   }
                 }
+
+                if (isSearchBatch) {
+                  let batchSummaryText = '';
+                  if (sentCount === 0) {
+                    const notFoundMsg = isCollectionBatch
+                      ? 'Não encontrei no Drive os arquivos solicitados do *Musical de Natal 2026*. Verifique se as músicas já estão na pasta do Drive ou fale com o regente. 🎵'
+                      : `Não encontrei no Drive os arquivos solicitados para *${intents[0].song_name}*. Verifique com o regente. 🎵`;
+                    batchSummaryText = notFoundMsg;
+                    await sendWhatsAppMessage({
+                      messaging_product: 'whatsapp',
+                      to: sender_phone,
+                      type: 'text',
+                      text: { body: notFoundMsg }
+                    });
+                  } else {
+                    const contextLabel = isCollectionBatch ? 'Musical de Natal 2026' : intents[0].song_name;
+                    batchSummaryText = `Enviei ${sentCount} arquivo(s) de ${contextLabel}: ${sentLabels.join(', ')}.`;
+
+                    if (missingItems.length > 0) {
+                      const groupedMissing = new Map();
+                      for (const item of missingItems) {
+                        const list = groupedMissing.get(item.song_name) || [];
+                        if (item.voice_part) {
+                          list.push(item.voice_part);
+                        } else if (item.file_type) {
+                          list.push(item.file_type === 'pdf' ? 'partitura' : item.file_type === 'txt' ? 'letra' : item.file_type);
+                        }
+                        groupedMissing.set(item.song_name, list);
+                      }
+                      const missingLines = Array.from(groupedMissing.entries()).map(([song, parts]) =>
+                        parts.length > 0 ? `• *${song}* (${parts.join(', ')})` : `• *${song}*`
+                      );
+                      const missingMsg = `⚠️ Alguns itens não foram encontrados no Drive:\n${missingLines.join('\n')}`;
+                      await sendWhatsAppMessage({
+                        messaging_product: 'whatsapp',
+                        to: sender_phone,
+                        type: 'text',
+                        text: { body: missingMsg }
+                      });
+                    }
+                  }
+
+                  await addMessageToHistory(sender_phone, 'assistant', batchSummaryText);
+                }
               } catch (error) {
                 console.error("Erro ao processar a mensagem:", error);
               }
@@ -219,6 +305,17 @@ app.post('/webhook', async (req, res) => {
     }
   }
 });
+
+function formatVoiceDisplay(intent) {
+  const labels = {
+    soprano: 'Soprano',
+    contralto: 'Contralto',
+    tenor: 'Tenor',
+    baixo: 'Baixo',
+    baritono: 'Barítono',
+  };
+  return intent.voice_part ? (labels[intent.voice_part] || intent.voice_part) : '';
+}
 
 async function sendWhatsAppMessage(payload) {
   if (!WHATSAPP_PHONE_NUMBER_ID || !WHATSAPP_ACCESS_TOKEN) {

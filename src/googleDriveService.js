@@ -1,6 +1,7 @@
 import { google } from 'googleapis';
 import Fuse from 'fuse.js';
 import OpenAI from 'openai';
+import { normalizeText } from './repertoire.js';
 
 const GOOGLE_SERVICE_ACCOUNT_JSON = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
 const GOOGLE_DRIVE_CORAL_FOLDER_ID = process.env.GOOGLE_DRIVE_CORAL_FOLDER_ID || process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID;
@@ -14,6 +15,76 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 let jwtClient;
 let drive;
 let openaiClient;
+
+const DRIVE_CACHE_TTL_MS = 60 * 1000;
+const driveListCache = new Map();
+
+function normalizeMatchText(str) {
+  return normalizeText(str)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function matchesFileType(file, fileType) {
+  const name = (file.name || '').toLowerCase();
+  if (fileType === 'txt') return file.mimeType === 'text/plain' || name.endsWith('.txt');
+  if (fileType === 'pdf') return file.mimeType === 'application/pdf' || name.endsWith('.pdf');
+  if (fileType === 'audio') {
+    return Boolean(file.mimeType?.startsWith('audio/') || name.match(/\.(mp3|wav|m4a|ogg|aac|flac|wma|opus)$/i));
+  }
+  return false;
+}
+
+function matchesVoicePart(fileName, voicePart) {
+  if (!voicePart) return true;
+  const normFile = normalizeMatchText(fileName);
+  const normVoice = normalizeMatchText(voicePart);
+
+  if (normVoice === 'soprano') {
+    return normFile.includes('soprano') || /\bsop(\s*[12])?\b/.test(normFile);
+  }
+  if (normVoice === 'contralto') {
+    return normFile.includes('contralto') || /\baltos?\b/.test(normFile);
+  }
+  if (normVoice === 'tenor') {
+    return normFile.includes('tenor') || /\bten\b/.test(normFile);
+  }
+  if (normVoice === 'baixo') {
+    return normFile.includes('baixo') || /\bbass\b/.test(normFile);
+  }
+  if (normVoice === 'baritono') {
+    return normFile.includes('baritono');
+  }
+  return normFile.includes(normVoice);
+}
+
+async function listDriveFilesCached(query, fields = 'files(id, name, mimeType, webContentLink)', orderBy = undefined) {
+  const cacheKey = `${query}|${fields}|${orderBy || ''}`;
+  const cached = driveListCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < DRIVE_CACHE_TTL_MS) {
+    return cached.files;
+  }
+
+  const params = {
+    q: query,
+    fields,
+    pageSize: 1000,
+  };
+  if (orderBy) params.orderBy = orderBy;
+
+  const res = await drive.files.list(params);
+  const files = res.data.files || [];
+  driveListCache.set(cacheKey, { files, timestamp: Date.now() });
+  return files;
+}
+
+function filterVoiceFiles(files, fileType, voicePart) {
+  if (fileType !== 'audio' || !voicePart) {
+    return files;
+  }
+  return files.filter(file => matchesVoicePart(file.name, voicePart));
+}
 
 function initGoogleDrive() {
   if (!GOOGLE_SERVICE_ACCOUNT_JSON || (!GOOGLE_DRIVE_CORAL_FOLDER_ID && !GOOGLE_DRIVE_HINARIO_FOLDER_ID && !GOOGLE_DRIVE_EGW_FOLDER_ID && !GOOGLE_DRIVE_LICAO_FOLDER_ID && !GOOGLE_DRIVE_LOUVOR_FOLDER_ID)) {
@@ -40,7 +111,7 @@ function initGoogleDrive() {
   });
 }
 
-export async function searchDrive(song_name, file_type, voice_part, category = 'coral') {
+export async function searchDrive(song_name, file_type, voice_part, category = 'coral', options = {}) {
   if (!drive) {
     initGoogleDrive();
     if (!drive) {
@@ -185,58 +256,126 @@ export async function searchDrive(song_name, file_type, voice_part, category = '
       };
 
     } else if (category === 'coral') {
+      const preferCollection = Boolean(options.collection);
       let candidates = [];
 
-      if (GOOGLE_DRIVE_CORAL_FOLDER_ID) {
-        const foldersRes = await drive.files.list({
-          q: `'${GOOGLE_DRIVE_CORAL_FOLDER_ID}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
-          fields: 'files(id, name)',
-          pageSize: 1000,
+      const addFileCandidate = (file, inCollectionFolder, contextPrefix = '') => {
+        if (!matchesFileType(file, file_type)) return;
+        const contextName = contextPrefix ? `${contextPrefix} ${file.name}` : file.name;
+        if (file_type === 'audio' && voice_part && !matchesVoicePart(contextName, voice_part)) {
+          return;
+        }
+        const cleanName = file.name.replace(/\.[^/.]+$/, '');
+        candidates.push({
+          type: 'louvor_file',
+          item: file,
+          name: cleanName,
+          normName: normalizeMatchText(cleanName),
+          inCollectionFolder,
         });
-        const folders = foldersRes.data.files || [];
-        folders.forEach(f => candidates.push({ type: 'coral_folder', id: f.id, name: f.name }));
+      };
+
+      if (GOOGLE_DRIVE_CORAL_FOLDER_ID) {
+        const folders = await listDriveFilesCached(
+          `'${GOOGLE_DRIVE_CORAL_FOLDER_ID}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+          'files(id, name)'
+        );
+        folders.forEach(f => {
+          candidates.push({
+            type: 'coral_folder',
+            id: f.id,
+            name: f.name,
+            normName: normalizeMatchText(f.name),
+            inCollectionFolder: false,
+          });
+        });
+
+        // Indexa subpastas e arquivos de pastas de eventos/musicais (ex: "Musical de Natal 2026")
+        const collectionFolders = folders.filter(f => {
+          const nf = normalizeMatchText(f.name);
+          return nf.includes('natal') || nf.includes('musical') || nf.includes('cantata');
+        });
+
+        for (const cf of collectionFolders) {
+          const children = await listDriveFilesCached(
+            `'${cf.id}' in parents and trashed = false`,
+            'files(id, name, mimeType, webContentLink)'
+          );
+
+          for (const child of children) {
+            if (child.mimeType === 'application/vnd.google-apps.folder') {
+              candidates.push({
+                type: 'coral_folder',
+                id: child.id,
+                name: child.name,
+                normName: normalizeMatchText(child.name),
+                inCollectionFolder: true,
+              });
+
+              const normChild = normalizeMatchText(child.name);
+              const isTypeOrVoiceSubfolder = /\b(partituras?|letras?|kits?|audios?|vozes|soprano|contralto|tenor|baixo|baritono)\b/.test(normChild);
+              if (isTypeOrVoiceSubfolder) {
+                const grandChildren = await listDriveFilesCached(
+                  `'${child.id}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
+                  'files(id, name, mimeType, webContentLink)'
+                );
+                grandChildren.forEach(gc => addFileCandidate(gc, true, child.name));
+              }
+            } else {
+              addFileCandidate(child, true);
+            }
+          }
+        }
       }
 
       if (GOOGLE_DRIVE_LOUVOR_FOLDER_ID) {
-        const filesRes = await drive.files.list({
-          q: `'${GOOGLE_DRIVE_LOUVOR_FOLDER_ID}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
-          fields: 'files(id, name, mimeType, webContentLink)',
-          pageSize: 1000,
-        });
-        let louvorFiles = filesRes.data.files || [];
-        
-        // Filter by file type
-        louvorFiles = louvorFiles.filter(file => {
-          if (file_type === 'txt') return file.mimeType === 'text/plain' || file.name.endsWith('.txt');
-          if (file_type === 'pdf') return file.mimeType === 'application/pdf' || file.name.endsWith('.pdf');
-          if (file_type === 'audio') return file.mimeType?.startsWith('audio/') || file.name.match(/\.(mp3|wav|m4a|ogg|aac|flac|wma|opus)$/i);
-          return false;
-        });
-
-        // Filter by voice part (if audio and voice_part present)
-        if (file_type === 'audio' && voice_part) {
-          louvorFiles = louvorFiles.filter(file => file.name.toLowerCase().includes(voice_part.toLowerCase()));
-        }
-
-        louvorFiles.forEach(f => {
-          const cleanName = f.name.replace(/\.[^/.]+$/, "");
-          candidates.push({ type: 'louvor_file', item: f, name: cleanName });
-        });
+        const louvorFiles = await listDriveFilesCached(
+          `'${GOOGLE_DRIVE_LOUVOR_FOLDER_ID}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
+          'files(id, name, mimeType, webContentLink)'
+        );
+        louvorFiles.forEach(f => addFileCandidate(f, false));
       }
 
       if (candidates.length === 0) {
-         return { found: false, error_message: 'Nenhuma pasta/arquivo de coral/louvor encontrado ou configurado.' };
+        return { found: false, error_message: 'Nenhuma pasta/arquivo de coral/louvor encontrado ou configurado.' };
       }
 
-      // Fuzzy match folders/files against song_name
-      const fuse = new Fuse(candidates, { keys: ['name'], threshold: 0.40, ignoreLocation: true, includeScore: true });
-      const fuzzyResults = fuse.search(song_name);
+      const normQuery = normalizeMatchText(song_name);
+      const exactMatches = candidates.filter(c => c.normName === normQuery);
+      let bestMatch = null;
+      let matchScore = 1.0;
+      let candidateNames = [];
 
-      if (fuzzyResults.length === 0 || fuzzyResults[0].score > 0.65) { 
-        return { found: false, error_message: `Não encontrei referências para '${song_name}' no Coral/Louvor.`, candidates: fuzzyResults.map(r => `${r.item.name}`) };
+      if (exactMatches.length > 0) {
+        bestMatch = preferCollection
+          ? (exactMatches.find(c => c.inCollectionFolder) || exactMatches[0])
+          : exactMatches[0];
+      } else {
+        const fuse = new Fuse(candidates, {
+          keys: ['normName'],
+          threshold: 0.40,
+          ignoreLocation: true,
+          ignoreFieldNorm: true,
+          includeScore: true,
+        });
+        const fuzzyResults = fuse.search(normQuery);
+        candidateNames = fuzzyResults.map(r => r.item.name);
+
+        if (fuzzyResults.length === 0 || fuzzyResults[0].score > 0.65) {
+          return {
+            found: false,
+            error_message: `Não encontrei referências para '${song_name}' no Coral/Louvor.`,
+            candidates: candidateNames,
+          };
+        }
+
+        const topScore = fuzzyResults[0].score;
+        const nearTop = fuzzyResults.filter(r => r.score <= topScore + 0.05);
+        bestMatch = preferCollection
+          ? (nearTop.find(r => r.item.inCollectionFolder)?.item || fuzzyResults[0].item)
+          : fuzzyResults[0].item;
+        matchScore = 1 - topScore;
       }
-
-      const bestMatch = fuzzyResults[0].item;
 
       if (bestMatch.type === 'louvor_file') {
         const bestFile = bestMatch.item;
@@ -245,38 +384,24 @@ export async function searchDrive(song_name, file_type, voice_part, category = '
           file_id: bestFile.id,
           file_name: bestFile.name,
           mime_type: bestFile.mimeType,
-          song_folder: 'Louvor (Arquivo Direto)',
-          score: (1 - fuzzyResults[0].score)
+          song_folder: bestMatch.inCollectionFolder ? 'Musical de Natal (Arquivo Direto)' : 'Louvor (Arquivo Direto)',
+          score: matchScore,
         };
       }
 
       const bestFolder = { id: bestMatch.id, name: bestMatch.name };
       const song_folder = bestFolder.name;
 
-      // List files in matched folder
-      const filesRes = await drive.files.list({
-        q: `'${bestFolder.id}' in parents and trashed = false`,
-        fields: 'files(id, name, mimeType, webContentLink)',
-        pageSize: 1000,
-      });
-      let files = filesRes.data.files || [];
+      let files = await listDriveFilesCached(
+        `'${bestFolder.id}' in parents and trashed = false`,
+        'files(id, name, mimeType, webContentLink)'
+      );
 
-      // Filter by file type
-      files = files.filter(file => {
-        if (file_type === 'txt') return file.mimeType === 'text/plain' || file.name.endsWith('.txt');
-        if (file_type === 'pdf') return file.mimeType === 'application/pdf' || file.name.endsWith('.pdf');
-        if (file_type === 'audio') return file.mimeType?.startsWith('audio/') || file.name.match(/\.(mp3|wav|m4a|ogg|aac|flac|wma|opus)$/i);
-        return false;
-      });
+      files = files.filter(file => matchesFileType(file, file_type));
 
-      // Filter by voice part (if audio and voice_part present)
-      if (file_type === 'audio' && voice_part) {
-        const filteredByVoice = files.filter(file => file.name.toLowerCase().includes(voice_part.toLowerCase()));
-        if (filteredByVoice.length > 0) {
-          files = filteredByVoice;
-        } else {
-          return { found: false, error_message: `Voz '${voice_part}' não encontrada para '${song_name}'.`, song_folder };
-        }
+      files = filterVoiceFiles(files, file_type, voice_part);
+      if (file_type === 'audio' && voice_part && files.length === 0) {
+        return { found: false, error_message: `Voz '${voice_part}' não encontrada para '${song_name}'.`, song_folder };
       }
 
       if (files.length === 0) {
@@ -290,7 +415,7 @@ export async function searchDrive(song_name, file_type, voice_part, category = '
         file_name: bestFile.name,
         mime_type: bestFile.mimeType,
         song_folder,
-        score: (1 - fuzzyResults[0].score)
+        score: matchScore,
       };
 
     } else {

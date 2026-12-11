@@ -1,5 +1,13 @@
 
 import OpenAI from 'openai';
+import {
+  COLLECTIONS,
+  MUSICAL_NATAL_2026_ID,
+  MUSICAL_NATAL_2026_SONGS,
+  VOICE_GROUPS,
+  detectCollectionFromText,
+  normalizeVoicePart,
+} from './repertoire.js';
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 
@@ -28,14 +36,15 @@ Retorne o formato:
 }
 
 CENÁRIO 2: Busca de Material (action: "search")
-APENAS se o usuário especificar os detalhes suficientes da música que deseja buscar (ou se na conversa anterior pelo histórico as informações já ficaram claras).
+APENAS se o usuário especificar os detalhes suficientes da música ou coleção que deseja buscar (ou se na conversa anterior pelo histórico as informações já ficaram claras).
 Retorne o formato: 
 {
   "action": "search",
   "category": "[coral | hinario | egw | licao | null]",
-  "song_name": "[Nome da Música, Hino ou Livro - string, em Title Case]",
+  "collection": "[musical_natal_2026 | null]",
+  "song_name": "[Nome da Música, Hino ou Livro - string, em Title Case, ou null se collection for preenchida]",
   "file_type": "[audio | pdf | txt | null]",
-  "voice_part": "[soprano | contralto | tenor | baixo | baritono | null]"
+  "voice_part": "[soprano | contralto | tenor | baixo | baritono | todos | null]"
 }
 
 CENÁRIO 3: Informações Estáticas (action: "info")
@@ -73,13 +82,25 @@ REGRAS CRÍTICAS PARA BUSCA E CATEGORIZAÇÃO E CONTEXTO:
    - "livro" ou livros clássicos de Ellen White (ex: "O Desejado de Todas as Nações", "Caminho a Cristo"): category: "egw", file_type: "pdf". NUNCA pergunte qual material ele quer se pedir um livro, assuma imediatamente PDF.
    - "partitura": category: "coral", file_type: "pdf"
    - "letra" da música: category: "coral", file_type: "txt"
-   - "áudio", "kit", "pista" ou naipes ("tenor", "baixo", "soprano", "contralto"): category: "coral", file_type: "audio"
+   - "áudio", "kit", "pista" ou naipes ("tenor", "baixo", "soprano", "contralto"): category: "coral", file_type: "audio".
+1.1. COLEÇÃO MUSICAL DE NATAL 2026 (collection: "musical_natal_2026"):
+   As músicas oficiais do Musical de Natal 2026 são:
+   ${MUSICAL_NATAL_2026_SONGS.map((s, idx) => `${idx + 1}. ${s}`).join('\n   ')}
+   - Se o usuário pedir materiais do "Musical de Natal", "Musical de Natal 2026", "Cantata de Natal" ou "músicas do musical de natal", use category: "coral", collection: "musical_natal_2026", song_name: null.
+   - NÃO tente listar as 8 músicas manualmente em 8 objetos separados quando usar "collection": basta retornar UM objeto com collection: "musical_natal_2026" (ou um por naipe/tipo se pedir várias coisas, ex: baixo e tenor, ou partituras + kits). O sistema expandirá automaticamente para todas as 8 músicas.
+   - REGRA DO NAIPE NO MUSICAL:
+     * Se o usuário especificar o(s) naipe(s) (ex: "todos os kits do baixo das músicas do musical de Natal 2026", "kits de contralto do musical de Natal"), retorne SOMENTE o(s) naipe(s) pedido(s) (ex: voice_part: "baixo"). Aqui "todos" refere-se a TODAS AS MÚSICAS do musical, não a todas as vozes!
+     * Se o usuário pedir TODOS os kits ou usar plural sem especificar naipe (ex: "todos os kits de voz do musical de Natal", "os kits de voz das músicas do musical de Natal", "todas as vozes do musical de Natal"), retorne collection: "musical_natal_2026", file_type: "audio", voice_part: "todos" (para mandar tudo de todas as 8 músicas).
+     * Se o usuário pedir no singular sem especificar naipe (ex: "quero o kit de voz do musical de Natal"), use action: "chat" perguntando: "Para qual naipe você deseja o kit do Musical de Natal 2026 (Soprano, Contralto, Tenor, Baixo ou Todos)?"
+   - Se o usuário pedir "as partituras [das músicas] do musical de Natal", retorne collection: "musical_natal_2026", file_type: "pdf", voice_part: null.
+   - Se o usuário pedir "as letras [das músicas] do musical de Natal", retorne collection: "musical_natal_2026", file_type: "txt", voice_part: null.
+   - Se o usuário perguntar apenas quais são as músicas do Musical de Natal 2026, use action: "chat" listando as 8 músicas acima de forma amigável.
 2. PEDIDO MÚLTIPLO: Se o usuário pedir VÁRIOS materiais na mesma mensagem (ex: "quero o contralto e a partitura da música X, e também a letra do hino Y"), crie uma ação "search" SEPARADA para CADA item solicitado e inclua todas elas no array "intents". Nunca junte nomes de músicas num só "search".
 3. CONTEXTO (MEMÓRIA): Você agora possui acesso ao histórico das últimas mensagens do usuário. Isso significa que se na mensagem passada o usuário perguntou "Tem a música Alfa e Ômega?", e agora ele mandar na nova mensagem "Sim, quero a de Tenor", VOCÊ DEVE cruzar as informações e montar um JSON de "search" com song_name: "Alfa e Ômega", file_type: "audio" e voice_part: "tenor". Nunca esqueça do contexto passado para completar a ação de buscar.
 5. FALTA DE VOZ EXIGIDA (APENAS PARA ÁUDIOS DE CORAL): Se o usuário quer áudio/kit e a voz (Soprano, Contralto, Tenor, Baixo) NÃO foi dita na mensagem atual e NÃO está no histórico:
-   - REGRA 1 (Lote/Plural): SE E SOMENTE SE a mensagem atual do usuário usar PLURAL explícito ou a palavra "todos" (ex: "os kits", "mande todos", "todas as vozes"), retorne 4 intenções de "search" separadas (uma para cada voz).
+   - REGRA 1 (Lote/Plural para música individual): SE E SOMENTE SE a mensagem atual do usuário pedir uma música específica usando PLURAL explícito ou a palavra "todos" sem citar um naipe específico (ex: "os kits da música Eu verei", "mande todos de Eu verei", "todas as vozes"), retorne voice_part: "todos" (ou 4 intenções de "search" separadas, uma para cada voz).
    - REGRA 2 (Singular/Nome da Música): Se o pedido for SINGULAR ("o kit") ou se o usuário enviar APENAS O NOME DA MÚSICA (ex: "Ainda há tempo", "Eu verei"), VOCÊ É ESTRITAMENTE PROIBIDO de buscar as 4 vozes! Você deve retornar UMA ÚNICA intenção com action "chat" perguntando: "Qual é o seu naipe (Soprano, Contralto, Tenor, Baixo ou Todos)?"
-   - ATENÇÃO: se pelo histórico ele já tiver respondido a voz em mensagens anteriores, você deve usar essa voz deduzida.
+   - ATENÇÃO: se pelo histórico ele já tiver respondido a voz em mensagens anteriores, você deve usar essa voz deduzida. Se no histórico o assunto era o Musical de Natal 2026 e ele responder só "baixo", "todos" ou "as partituras", preencha collection: "musical_natal_2026"!
 6. FALTA DE VOLUME (Livros EGW): ATENÇÃO! Alguns livros de Ellen White possuem múltiplos volumes. São eles:
    - "Mensagens Escolhidas" (volumes 1 ao 3)
    - "Mente, Caráter e Personalidade" (volumes 1 ao 2)
@@ -103,6 +124,15 @@ Resposta: { "intents": [
   {"action": "search", "category": "coral", "song_name": "Ainda Há Tempo", "file_type": "audio", "voice_part": "contralto"},
   {"action": "search", "category": "hinario", "song_name": "450", "file_type": "txt", "voice_part": null}
 ] }
+
+Usuário: "Me mande os kits de voz das músicas do musical de Natal"
+Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "audio", "voice_part": "todos"} ] }
+
+Usuário: "Me mande todos os kits do baixo das músicas do musical de Natal 2026"
+Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "audio", "voice_part": "baixo"} ] }
+
+Usuário: "Me mande as partituras do musical de Natal"
+Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "pdf", "voice_part": null} ] }
 
 Usuário: "Me mande os kits de voz da música Eu verei"
 Resposta: { "intents": [ 
@@ -209,16 +239,64 @@ export async function parseIntent(message, history = [], sender_name = "Membro d
       }
     }
 
-    return intents.map(intent => ({
+    const normalized = intents.map(intent => ({
       ...intent,
       category: intent.category || 'coral',
       raw_message: message,
-      confidence: intent.song_name || intent.file_type || intent.voice_part ? 0.9 : 0.1,
-      ambiguous: !(intent.song_name || intent.file_type || intent.voice_part),
+      confidence: intent.song_name || intent.collection || intent.file_type || intent.voice_part ? 0.9 : 0.1,
+      ambiguous: !(intent.song_name || intent.collection || intent.file_type || intent.voice_part),
       alternatives: []
     }));
+
+    return expandIntents(normalized);
   } catch (error) {
     console.error('Error calling OpenAI API:', error);
     return [{ action: 'chat', chat_response: "Ocorreu um erro ao processar o seu pedido.", category: null, song_name: null, file_type: null, voice_part: null, raw_message: message, error: error.message }];
   }
+}
+
+export function expandIntents(intents = []) {
+  const expanded = [];
+
+  for (const intent of intents) {
+    if (intent.action !== 'search') {
+      expanded.push(intent);
+      continue;
+    }
+
+    const collectionId =
+      (intent.collection && COLLECTIONS[intent.collection] ? intent.collection : null) ||
+      detectCollectionFromText(intent.collection) ||
+      detectCollectionFromText(intent.song_name);
+
+    const songs = collectionId
+      ? COLLECTIONS[collectionId].songs
+      : [intent.song_name];
+
+    const normalizedVoice = normalizeVoicePart(intent.voice_part);
+    const voiceGroup = VOICE_GROUPS[normalizedVoice] ? normalizedVoice : null;
+
+    let voiceParts;
+    if (intent.file_type === 'audio' && voiceGroup) {
+      voiceParts = VOICE_GROUPS[voiceGroup];
+    } else if (intent.file_type === 'audio' && normalizedVoice) {
+      voiceParts = [normalizedVoice];
+    } else {
+      voiceParts = [null];
+    }
+
+    for (const songName of songs) {
+      for (const voicePart of voiceParts) {
+        expanded.push({
+          ...intent,
+          collection: collectionId || null,
+          song_name: songName,
+          voice_part: voicePart,
+          voice_group: voiceGroup,
+        });
+      }
+    }
+  }
+
+  return expanded;
 }
