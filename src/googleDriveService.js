@@ -79,11 +79,163 @@ async function listDriveFilesCached(query, fields = 'files(id, name, mimeType, w
   return files;
 }
 
+const STANDARD_VOICES = ['soprano', 'contralto', 'tenor', 'baixo', 'baritono'];
+
 function filterVoiceFiles(files, fileType, voicePart) {
   if (fileType !== 'audio' || !voicePart) {
     return files;
   }
   return files.filter(file => matchesVoicePart(file.name, voicePart));
+}
+
+export function resolveRequestedVoicesFromAudioFiles(audioEntries, requestedVoices = []) {
+  const byFileId = new Map();
+  const missingVoices = [];
+
+  for (const voice of requestedVoices) {
+    const allMatches = audioEntries.filter(entry => matchesVoicePart(entry.contextName, voice));
+    // Prefere arquivo exclusivo do naipe pedido antes de um arquivo combinado (ex: "Tenor e Baixo")
+    const exclusiveMatch = allMatches.find(entry =>
+      !STANDARD_VOICES.some(other => other !== voice && matchesVoicePart(entry.contextName, other))
+    );
+    const matched = exclusiveMatch || allMatches[0];
+
+    if (!matched) {
+      missingVoices.push(voice);
+      continue;
+    }
+
+    const existing = byFileId.get(matched.file.id);
+    if (existing) {
+      if (!existing.matchedVoices.includes(voice)) {
+        existing.matchedVoices.push(voice);
+      }
+    } else {
+      byFileId.set(matched.file.id, {
+        file: matched.file,
+        matchedVoices: [voice],
+      });
+    }
+  }
+
+  return {
+    items: Array.from(byFileId.values()),
+    missingVoices,
+  };
+}
+
+async function collectCoralCandidates(file_type) {
+  const candidates = [];
+
+  const addFileCandidate = (file, inCollectionFolder, contextPrefix = '') => {
+    if (!matchesFileType(file, file_type)) return;
+    const contextName = contextPrefix ? `${contextPrefix} ${file.name}` : file.name;
+    const cleanName = file.name.replace(/\.[^/.]+$/, '');
+    candidates.push({
+      type: 'louvor_file',
+      item: file,
+      name: cleanName,
+      normName: normalizeMatchText(cleanName),
+      contextName,
+      inCollectionFolder,
+    });
+  };
+
+  if (GOOGLE_DRIVE_CORAL_FOLDER_ID) {
+    const folders = await listDriveFilesCached(
+      `'${GOOGLE_DRIVE_CORAL_FOLDER_ID}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+      'files(id, name)'
+    );
+    folders.forEach(f => {
+      candidates.push({
+        type: 'coral_folder',
+        id: f.id,
+        name: f.name,
+        normName: normalizeMatchText(f.name),
+        inCollectionFolder: false,
+      });
+    });
+
+    const collectionFolders = folders.filter(f => {
+      const nf = normalizeMatchText(f.name);
+      return nf.includes('natal') || nf.includes('musical') || nf.includes('cantata');
+    });
+
+    for (const cf of collectionFolders) {
+      const children = await listDriveFilesCached(
+        `'${cf.id}' in parents and trashed = false`,
+        'files(id, name, mimeType, webContentLink)'
+      );
+
+      for (const child of children) {
+        if (child.mimeType === 'application/vnd.google-apps.folder') {
+          candidates.push({
+            type: 'coral_folder',
+            id: child.id,
+            name: child.name,
+            normName: normalizeMatchText(child.name),
+            inCollectionFolder: true,
+          });
+
+          const normChild = normalizeMatchText(child.name);
+          const isTypeOrVoiceSubfolder = /\b(partituras?|letras?|kits?|audios?|vozes|soprano|contralto|tenor|baixo|baritono)\b/.test(normChild);
+          if (isTypeOrVoiceSubfolder) {
+            const grandChildren = await listDriveFilesCached(
+              `'${child.id}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
+              'files(id, name, mimeType, webContentLink)'
+            );
+            grandChildren.forEach(gc => addFileCandidate(gc, true, child.name));
+          }
+        } else {
+          addFileCandidate(child, true);
+        }
+      }
+    }
+  }
+
+  if (GOOGLE_DRIVE_LOUVOR_FOLDER_ID) {
+    const louvorFiles = await listDriveFilesCached(
+      `'${GOOGLE_DRIVE_LOUVOR_FOLDER_ID}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
+      'files(id, name, mimeType, webContentLink)'
+    );
+    louvorFiles.forEach(f => addFileCandidate(f, false));
+  }
+
+  return candidates;
+}
+
+function selectBestCandidate(candidates, song_name, preferCollection) {
+  const normQuery = normalizeMatchText(song_name);
+  const exactMatches = candidates.filter(c => c.normName === normQuery);
+
+  if (exactMatches.length > 0) {
+    const bestMatch = preferCollection
+      ? (exactMatches.find(c => c.inCollectionFolder) || exactMatches[0])
+      : exactMatches[0];
+    return { bestMatch, matchScore: 1.0, candidateNames: [] };
+  }
+
+  const fuse = new Fuse(candidates, {
+    keys: ['normName'],
+    threshold: 0.40,
+    ignoreLocation: true,
+    ignoreFieldNorm: true,
+    includeScore: true,
+  });
+  const fuzzyResults = fuse.search(normQuery);
+  const candidateNames = fuzzyResults.map(r => r.item.name);
+
+  if (fuzzyResults.length === 0 || fuzzyResults[0].score > 0.65) {
+    return { bestMatch: null, matchScore: 0, candidateNames };
+  }
+
+  const topScore = fuzzyResults[0].score;
+  const nearTop = fuzzyResults.filter(r => r.score <= topScore + 0.05);
+  const bestMatch = preferCollection
+    ? (nearTop.find(r => r.item.inCollectionFolder)?.item || fuzzyResults[0].item)
+    : fuzzyResults[0].item;
+
+  return { bestMatch, matchScore: 1 - topScore, candidateNames };
 }
 
 function initGoogleDrive() {
@@ -257,124 +409,25 @@ export async function searchDrive(song_name, file_type, voice_part, category = '
 
     } else if (category === 'coral') {
       const preferCollection = Boolean(options.collection);
-      let candidates = [];
+      let candidates = await collectCoralCandidates(file_type);
 
-      const addFileCandidate = (file, inCollectionFolder, contextPrefix = '') => {
-        if (!matchesFileType(file, file_type)) return;
-        const contextName = contextPrefix ? `${contextPrefix} ${file.name}` : file.name;
-        if (file_type === 'audio' && voice_part && !matchesVoicePart(contextName, voice_part)) {
-          return;
-        }
-        const cleanName = file.name.replace(/\.[^/.]+$/, '');
-        candidates.push({
-          type: 'louvor_file',
-          item: file,
-          name: cleanName,
-          normName: normalizeMatchText(cleanName),
-          inCollectionFolder,
-        });
-      };
-
-      if (GOOGLE_DRIVE_CORAL_FOLDER_ID) {
-        const folders = await listDriveFilesCached(
-          `'${GOOGLE_DRIVE_CORAL_FOLDER_ID}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
-          'files(id, name)'
+      if (file_type === 'audio' && voice_part) {
+        candidates = candidates.filter(
+          c => c.type === 'coral_folder' || matchesVoicePart(c.contextName || c.name, voice_part)
         );
-        folders.forEach(f => {
-          candidates.push({
-            type: 'coral_folder',
-            id: f.id,
-            name: f.name,
-            normName: normalizeMatchText(f.name),
-            inCollectionFolder: false,
-          });
-        });
-
-        // Indexa subpastas e arquivos de pastas de eventos/musicais (ex: "Musical de Natal 2026")
-        const collectionFolders = folders.filter(f => {
-          const nf = normalizeMatchText(f.name);
-          return nf.includes('natal') || nf.includes('musical') || nf.includes('cantata');
-        });
-
-        for (const cf of collectionFolders) {
-          const children = await listDriveFilesCached(
-            `'${cf.id}' in parents and trashed = false`,
-            'files(id, name, mimeType, webContentLink)'
-          );
-
-          for (const child of children) {
-            if (child.mimeType === 'application/vnd.google-apps.folder') {
-              candidates.push({
-                type: 'coral_folder',
-                id: child.id,
-                name: child.name,
-                normName: normalizeMatchText(child.name),
-                inCollectionFolder: true,
-              });
-
-              const normChild = normalizeMatchText(child.name);
-              const isTypeOrVoiceSubfolder = /\b(partituras?|letras?|kits?|audios?|vozes|soprano|contralto|tenor|baixo|baritono)\b/.test(normChild);
-              if (isTypeOrVoiceSubfolder) {
-                const grandChildren = await listDriveFilesCached(
-                  `'${child.id}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
-                  'files(id, name, mimeType, webContentLink)'
-                );
-                grandChildren.forEach(gc => addFileCandidate(gc, true, child.name));
-              }
-            } else {
-              addFileCandidate(child, true);
-            }
-          }
-        }
-      }
-
-      if (GOOGLE_DRIVE_LOUVOR_FOLDER_ID) {
-        const louvorFiles = await listDriveFilesCached(
-          `'${GOOGLE_DRIVE_LOUVOR_FOLDER_ID}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
-          'files(id, name, mimeType, webContentLink)'
-        );
-        louvorFiles.forEach(f => addFileCandidate(f, false));
       }
 
       if (candidates.length === 0) {
         return { found: false, error_message: 'Nenhuma pasta/arquivo de coral/louvor encontrado ou configurado.' };
       }
 
-      const normQuery = normalizeMatchText(song_name);
-      const exactMatches = candidates.filter(c => c.normName === normQuery);
-      let bestMatch = null;
-      let matchScore = 1.0;
-      let candidateNames = [];
-
-      if (exactMatches.length > 0) {
-        bestMatch = preferCollection
-          ? (exactMatches.find(c => c.inCollectionFolder) || exactMatches[0])
-          : exactMatches[0];
-      } else {
-        const fuse = new Fuse(candidates, {
-          keys: ['normName'],
-          threshold: 0.40,
-          ignoreLocation: true,
-          ignoreFieldNorm: true,
-          includeScore: true,
-        });
-        const fuzzyResults = fuse.search(normQuery);
-        candidateNames = fuzzyResults.map(r => r.item.name);
-
-        if (fuzzyResults.length === 0 || fuzzyResults[0].score > 0.65) {
-          return {
-            found: false,
-            error_message: `Não encontrei referências para '${song_name}' no Coral/Louvor.`,
-            candidates: candidateNames,
-          };
-        }
-
-        const topScore = fuzzyResults[0].score;
-        const nearTop = fuzzyResults.filter(r => r.score <= topScore + 0.05);
-        bestMatch = preferCollection
-          ? (nearTop.find(r => r.item.inCollectionFolder)?.item || fuzzyResults[0].item)
-          : fuzzyResults[0].item;
-        matchScore = 1 - topScore;
+      const { bestMatch, matchScore, candidateNames } = selectBestCandidate(candidates, song_name, preferCollection);
+      if (!bestMatch) {
+        return {
+          found: false,
+          error_message: `Não encontrei referências para '${song_name}' no Coral/Louvor.`,
+          candidates: candidateNames,
+        };
       }
 
       if (bestMatch.type === 'louvor_file') {
@@ -558,6 +611,108 @@ ${promptContext}
   } catch (error) {
     console.error('Google Drive API/Busca error:', error);
     return { found: false, error_message: 'Erro ao buscar arquivos nas nuvens.' };
+  }
+}
+
+export async function searchSongVoices(song_name, requestedVoices = [], options = {}) {
+  if (!drive) {
+    initGoogleDrive();
+    if (!drive) {
+      return {
+        found: false,
+        song_found: false,
+        items: [],
+        missingVoices: [...requestedVoices],
+        error_message: 'Google Drive service not initialized.',
+      };
+    }
+  }
+
+  try {
+    const preferCollection = Boolean(options.collection);
+    const candidates = await collectCoralCandidates('audio');
+    if (candidates.length === 0) {
+      return {
+        found: false,
+        song_found: false,
+        items: [],
+        missingVoices: [...requestedVoices],
+        error_message: 'Nenhuma pasta/arquivo de coral/louvor encontrado ou configurado.',
+      };
+    }
+
+    const folderCandidates = candidates.filter(c => c.type === 'coral_folder');
+    const folderMatch = folderCandidates.length > 0
+      ? selectBestCandidate(folderCandidates, song_name, preferCollection)
+      : { bestMatch: null };
+
+    if (folderMatch.bestMatch) {
+      const folder = folderMatch.bestMatch;
+      const files = await listDriveFilesCached(
+        `'${folder.id}' in parents and trashed = false`,
+        'files(id, name, mimeType, webContentLink)'
+      );
+      const audioEntries = files
+        .filter(file => matchesFileType(file, 'audio'))
+        .map(file => ({ file, contextName: file.name }));
+
+      const { items, missingVoices } = resolveRequestedVoicesFromAudioFiles(audioEntries, requestedVoices);
+      return {
+        found: items.length > 0,
+        song_found: true,
+        song_folder: folder.name,
+        items,
+        missingVoices,
+      };
+    }
+
+    // Fallback para arquivos soltos (ex: dentro de pasta do musical ou de Louvor)
+    const stripVoiceWords = (name) =>
+      normalizeMatchText(name)
+        .replace(/\b(sopranos?|contraltos?|tenores?|baixos?|baritonos?|sop|altos?|ten|bass)\b/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const flatCandidates = candidates
+      .filter(c => c.type === 'louvor_file')
+      .map(c => ({ ...c, normName: stripVoiceWords(c.name) || c.normName }));
+
+    const flatMatch = flatCandidates.length > 0
+      ? selectBestCandidate(flatCandidates, song_name, preferCollection)
+      : { bestMatch: null };
+
+    if (!flatMatch.bestMatch) {
+      return {
+        found: false,
+        song_found: false,
+        items: [],
+        missingVoices: [...requestedVoices],
+        error_message: `Não encontrei referências para '${song_name}' no Coral/Louvor.`,
+      };
+    }
+
+    const targetNorm = flatMatch.bestMatch.normName;
+    const songAudioEntries = flatCandidates
+      .filter(c => c.normName === targetNorm)
+      .map(c => ({ file: c.item, contextName: c.contextName || c.item.name }));
+
+    const { items, missingVoices } = resolveRequestedVoicesFromAudioFiles(songAudioEntries, requestedVoices);
+    return {
+      found: items.length > 0,
+      song_found: true,
+      song_folder: flatMatch.bestMatch.inCollectionFolder ? 'Musical de Natal (Arquivo Direto)' : 'Louvor (Arquivo Direto)',
+      items,
+      missingVoices,
+    };
+  } catch (error) {
+    console.error('Google Drive API/Busca (searchSongVoices) error:', error);
+    return {
+      found: false,
+      song_found: false,
+      items: [],
+      missingVoices: [...requestedVoices],
+      error_message: 'Erro ao buscar arquivos nas nuvens.',
+    };
   }
 }
 

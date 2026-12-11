@@ -3,7 +3,7 @@ import 'dotenv/config';
 import express from 'express';
 import { google } from 'googleapis';
 import { parseIntent } from './intentParser.js';
-import { searchDrive, downloadFileBuffer, getPaletteImagesFromDrive } from './googleDriveService.js';
+import { searchDrive, searchSongVoices, downloadFileBuffer, getPaletteImagesFromDrive } from './googleDriveService.js';
 import { buildResponse } from './responseBuilder.js';
 import { uploadMediaToWhatsApp } from './whatsappMediaService.js';
 import { getHistory, addMessageToHistory } from './memoryService.js';
@@ -74,8 +74,11 @@ app.post('/webhook', async (req, res) => {
                 const intents = await parseIntent(userText, history, sender_name);
                 console.log('Intents parsed:', JSON.stringify(intents, null, 2));
 
-                // Checa se é pedido em lote (ex: todas as vozes de uma música ou músicas do Musical de Natal)
-                const isSearchBatch = intents.length > 1 && intents.every(i => i.action === 'search' && i.category === 'coral');
+                // Checa se é pedido em lote (ex: várias músicas ou várias vozes)
+                const isSearchBatch =
+                  intents.length > 0 &&
+                  intents.every(i => i.action === 'search' && i.category === 'coral') &&
+                  (intents.length > 1 || intents.some(i => Array.isArray(i.voice_parts) && i.voice_parts.length > 1));
                 const isCollectionBatch = isSearchBatch && intents.some(i => i.collection);
                 const sentFileIds = new Set();
                 const sentLabels = [];
@@ -149,6 +152,116 @@ app.post('/webhook', async (req, res) => {
                         }
                       }
                     }
+                  } else if (
+                    intent.action === 'search' &&
+                    intent.category === 'coral' &&
+                    intent.file_type === 'audio' &&
+                    Array.isArray(intent.voice_parts) &&
+                    intent.voice_parts.length > 0
+                  ) {
+                    const voiceResult = await searchSongVoices(
+                      intent.song_name,
+                      intent.voice_parts,
+                      { collection: intent.collection }
+                    );
+                    console.log('Drive song voices result:', JSON.stringify({
+                      song: intent.song_name,
+                      found: voiceResult.found,
+                      items: voiceResult.items.map(it => ({ file: it.file.name, voices: it.matchedVoices })),
+                      missingVoices: voiceResult.missingVoices,
+                    }, null, 2));
+
+                    if (!intent.suppress_missing_voice_warning && voiceResult.missingVoices.length > 0) {
+                      if (!isSearchBatch) {
+                        const missingVoice = voiceResult.missingVoices[0];
+                        const failResult = {
+                          found: false,
+                          error_message: voiceResult.error_message || `Voz '${missingVoice}' não encontrada para '${intent.song_name}'.`,
+                        };
+                        const errResponse = buildResponse(intent, failResult, null, sender_phone);
+                        await addMessageToHistory(sender_phone, 'assistant', errResponse.message_text);
+                        await sendWhatsAppMessage(errResponse.api_payload);
+                        continue;
+                      }
+                      for (const mv of voiceResult.missingVoices) {
+                        missingItems.push({
+                          song_name: intent.song_name,
+                          voice_part: mv,
+                          file_type: 'audio',
+                        });
+                      }
+                    }
+
+                    for (const item of voiceResult.items) {
+                      if (isSearchBatch && sentFileIds.has(item.file.id)) {
+                        console.log(`Arquivo duplicado no lote ignorado: ${item.file.name} (${item.file.id})`);
+                        continue;
+                      }
+
+                      const voiceLabel = item.matchedVoices.map(formatVoiceName).join(' / ');
+                      const itemIntent = {
+                        ...intent,
+                        voice_part: item.matchedVoices[0],
+                      };
+
+                      let itemDriveResult = {
+                        found: true,
+                        file_id: item.file.id,
+                        file_name: item.file.name,
+                        mime_type: item.file.mimeType,
+                      };
+
+                      try {
+                        console.log('Baixando arquivo do Drive...');
+                        const buffer = await downloadFileBuffer(item.file.id);
+                        console.log('Enviando para a Meta...');
+                        const media_id = await uploadMediaToWhatsApp(buffer, item.file.mimeType, item.file.name);
+                        console.log('Media enviada, id:', media_id);
+                        itemDriveResult.media_id = media_id;
+                      } catch (uploadError) {
+                        console.error('Error migrating media to Meta Servers:', uploadError);
+                        itemDriveResult = {
+                          found: false,
+                          error_message: 'Encontrei o arquivo, mas ocorreu um erro de conexão ao tentar prepará-lo para envio no WhatsApp.',
+                        };
+                      }
+
+                      if (!itemDriveResult.found) {
+                        if (isSearchBatch) {
+                          if (!intent.suppress_missing_voice_warning) {
+                            missingItems.push({
+                              song_name: intent.song_name,
+                              voice_part: voiceLabel,
+                              file_type: 'audio',
+                            });
+                          }
+                          continue;
+                        }
+                        const errResponse = buildResponse(itemIntent, itemDriveResult, null, sender_phone);
+                        await addMessageToHistory(sender_phone, 'assistant', errResponse.message_text);
+                        await sendWhatsAppMessage(errResponse.api_payload);
+                        continue;
+                      }
+
+                      const response = buildResponse(itemIntent, itemDriveResult, null, sender_phone);
+                      if (isSearchBatch) {
+                        sentFileIds.add(item.file.id);
+                        sentCount++;
+                        sentLabels.push(`${intent.song_name} (${voiceLabel})`);
+                        await sendWhatsAppMessage({
+                          messaging_product: 'whatsapp',
+                          to: sender_phone,
+                          type: 'text',
+                          text: { body: `🎶 *${intent.song_name}*${voiceLabel ? ` — ${voiceLabel}` : ''}` }
+                        });
+                        await new Promise(resolve => setTimeout(resolve, 150));
+                      } else {
+                        await addMessageToHistory(sender_phone, 'assistant', response.message_text);
+                      }
+
+                      await sendWhatsAppMessage(response.api_payload);
+                    }
+                    continue;
                   } else if (intent.action === 'search') {
                     driveResult = await searchDrive(
                       intent.song_name,
@@ -209,7 +322,7 @@ app.post('/webhook', async (req, res) => {
                     sentLabels.push(`${intent.song_name}${intent.voice_part ? ` (${intent.voice_part})` : ''}`);
 
                     if (intent.file_type === 'audio') {
-                      const voiceDisplay = formatVoiceDisplay(intent);
+                      const voiceDisplay = formatVoiceName(intent.voice_part);
                       await sendWhatsAppMessage({
                         messaging_product: 'whatsapp',
                         to: sender_phone,
@@ -306,7 +419,7 @@ app.post('/webhook', async (req, res) => {
   }
 });
 
-function formatVoiceDisplay(intent) {
+function formatVoiceName(voicePart) {
   const labels = {
     soprano: 'Soprano',
     contralto: 'Contralto',
@@ -314,7 +427,7 @@ function formatVoiceDisplay(intent) {
     baixo: 'Baixo',
     baritono: 'Barítono',
   };
-  return intent.voice_part ? (labels[intent.voice_part] || intent.voice_part) : '';
+  return voicePart ? (labels[voicePart] || voicePart) : '';
 }
 
 async function sendWhatsAppMessage(payload) {

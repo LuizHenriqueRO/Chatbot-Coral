@@ -135,12 +135,7 @@ Usuário: "Me mande as partituras do musical de Natal"
 Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": "musical_natal_2026", "song_name": null, "file_type": "pdf", "voice_part": null} ] }
 
 Usuário: "Me mande os kits de voz da música Eu verei"
-Resposta: { "intents": [ 
-  {"action": "search", "category": "coral", "song_name": "Eu Verei", "file_type": "audio", "voice_part": "soprano"},
-  {"action": "search", "category": "coral", "song_name": "Eu Verei", "file_type": "audio", "voice_part": "contralto"},
-  {"action": "search", "category": "coral", "song_name": "Eu Verei", "file_type": "audio", "voice_part": "tenor"},
-  {"action": "search", "category": "coral", "song_name": "Eu Verei", "file_type": "audio", "voice_part": "baixo"}
-] }
+Resposta: { "intents": [ {"action": "search", "category": "coral", "collection": null, "song_name": "Eu Verei", "file_type": "audio", "voice_part": "todos"} ] }
 
 Usuário: "Por favor, eu quero O Desejado de Todas as Nações."
 Resposta: { "intents": [ {"action": "search", "category": "egw", "song_name": "O Desejado De Todas As Nações", "file_type": "pdf", "voice_part": null} ] }
@@ -257,6 +252,7 @@ export async function parseIntent(message, history = [], sender_name = "Membro d
 
 export function expandIntents(intents = []) {
   const expanded = [];
+  const audioIndexByKey = new Map();
 
   for (const intent of intents) {
     if (intent.action !== 'search') {
@@ -274,27 +270,73 @@ export function expandIntents(intents = []) {
       : [intent.song_name];
 
     const normalizedVoice = normalizeVoicePart(intent.voice_part);
-    const voiceGroup = VOICE_GROUPS[normalizedVoice] ? normalizedVoice : null;
+    const isAllVoices = intent.file_type === 'audio' && normalizedVoice === 'todos';
 
-    let voiceParts;
-    if (intent.file_type === 'audio' && voiceGroup) {
-      voiceParts = VOICE_GROUPS[voiceGroup];
-    } else if (intent.file_type === 'audio' && normalizedVoice) {
-      voiceParts = [normalizedVoice];
-    } else {
-      voiceParts = [null];
+    let voiceParts = [];
+    let finalVoicePart = null;
+    if (intent.file_type === 'audio') {
+      if (isAllVoices) {
+        voiceParts = [...VOICE_GROUPS.todos];
+        finalVoicePart = 'todos';
+      } else if (normalizedVoice) {
+        voiceParts = [normalizedVoice];
+        finalVoicePart = normalizedVoice;
+      }
     }
 
     for (const songName of songs) {
-      for (const voicePart of voiceParts) {
+      const category = intent.category || 'coral';
+
+      if (category === 'coral' && intent.file_type === 'audio' && voiceParts.length > 0) {
+        const mergeKey = `${collectionId || ''}|${songName}`;
+        const existingIdx = audioIndexByKey.get(mergeKey);
+
+        if (existingIdx !== undefined) {
+          const existing = expanded[existingIdx];
+          for (const vp of voiceParts) {
+            if (!existing.voice_parts.includes(vp)) {
+              existing.voice_parts.push(vp);
+            }
+          }
+          existing.suppress_missing_voice_warning = existing.suppress_missing_voice_warning || isAllVoices;
+          continue;
+        }
+
+        audioIndexByKey.set(mergeKey, expanded.length);
         expanded.push({
           ...intent,
+          category,
           collection: collectionId || null,
           song_name: songName,
-          voice_part: voicePart,
-          voice_group: voiceGroup,
+          voice_part: finalVoicePart,
+          voice_parts: [...voiceParts],
+          suppress_missing_voice_warning: isAllVoices,
+        });
+      } else {
+        expanded.push({
+          ...intent,
+          category,
+          collection: collectionId || null,
+          song_name: songName,
+          voice_part: null,
+          voice_parts: [],
+          suppress_missing_voice_warning: false,
         });
       }
+    }
+  }
+
+  // Se o modelo emitiu separadamente os 4 naipes padrão para a mesma música sem especificar um único naipe
+  for (const item of expanded) {
+    if (
+      item.action === 'search' &&
+      item.category === 'coral' &&
+      item.file_type === 'audio' &&
+      item.voice_parts.length === VOICE_GROUPS.todos.length &&
+      VOICE_GROUPS.todos.every(v => item.voice_parts.includes(v))
+    ) {
+      item.voice_part = 'todos';
+      item.suppress_missing_voice_warning = true;
     }
   }
 
